@@ -15,6 +15,7 @@ DATA = ROOT / "data"
 YT_CSV = DATA / "youtube.csv"
 VID_CSV = DATA / "videos.csv"
 BTC_CSV = DATA / "btc.csv"
+BTC_FULL = DATA / "btc_full.csv"
 OUT_JSON = DATA / "data.json"
 FIELDS = ["date", "channel_id", "views", "subscribers", "videos"]
 VFIELDS = ["date", "channel_id", "uploads_7d", "views", "likes", "comments", "n"]
@@ -164,6 +165,74 @@ def fetch_btc():
     return out
 
 
+def _bitstamp_daily(start):
+    """Tageskurse von Bitstamp ab Unix-Zeit start (kein API-Key nötig)."""
+    out, now = {}, int(datetime.now(timezone.utc).timestamp())
+    while start < now:
+        r = requests.get("https://www.bitstamp.net/api/v2/ohlc/btcusd/", timeout=30,
+                         params={"step": 86400, "limit": 1000, "start": start,
+                                 "end": min(now, start + 999 * 86400)})
+        r.raise_for_status()
+        ohlc = r.json()["data"]["ohlc"]
+        if not ohlc:
+            break
+        for c in ohlc:
+            d = datetime.fromtimestamp(int(c["timestamp"]), tz=timezone.utc).date().isoformat()
+            if float(c["close"]) > 0:
+                out[d] = float(c["close"])
+        last = int(ohlc[-1]["timestamp"])
+        if last + 86400 <= start:
+            break
+        start = last + 86400
+    return out
+
+
+def _cryptocompare_daily():
+    """Ersatzquelle, falls Bitstamp nicht erreichbar ist."""
+    out, to = {}, int(datetime.now(timezone.utc).timestamp())
+    for _ in range(9):
+        r = requests.get("https://min-api.cryptocompare.com/data/v2/histoday", timeout=30,
+                         params={"fsym": "BTC", "tsym": "USD", "limit": 2000, "toTs": to})
+        r.raise_for_status()
+        data = r.json()["Data"]["Data"]
+        for c in data:
+            if c["close"] > 0:
+                out[datetime.fromtimestamp(c["time"], tz=timezone.utc).date().isoformat()] = float(c["close"])
+        to = data[0]["time"] - 86400
+        if data[0]["time"] < 1283299200:  # vor Sep. 2010
+            break
+    return out
+
+
+def fetch_btc_full():
+    """BTC/USD Tagesschlusskurse seit 2011 für den Bullrun-Vergleich. Spätere Läufe hängen nur Neues an."""
+    old = {}
+    if BTC_FULL.exists():
+        with BTC_FULL.open(encoding="utf-8") as f:
+            old = {r["date"]: float(r["close"]) for r in csv.DictReader(f)}
+    start = int(datetime(2011, 9, 13, tzinfo=timezone.utc).timestamp())
+    if old:
+        start = int(datetime.fromisoformat(max(old)).replace(tzinfo=timezone.utc).timestamp()) - 5 * 86400
+    new = {}
+    for source in (lambda: _bitstamp_daily(start), _cryptocompare_daily):
+        try:
+            new = source()
+        except (requests.RequestException, KeyError, ValueError, IndexError, TypeError) as e:
+            print(f"Warnung: BTC-Langzeitverlauf, Quelle fehlgeschlagen ({e})", file=sys.stderr)
+        if new:
+            break
+    old.update(new)
+    if not old:
+        print("Warnung: BTC-Langzeitverlauf: keine Daten erhalten (Bitstamp und CryptoCompare lieferten nichts).", file=sys.stderr)
+    if old:
+        with BTC_FULL.open("w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["date", "close"])
+            for d in sorted(old):
+                w.writerow([d, old[d]])
+        print(f"BTC-Langzeitverlauf: {len(old)} Tage ({min(old)} bis {max(old)}).")
+
+
 def channel_info():
     """Kanal-ID -> Name und Region, aus channels.json (Handles über data/handles.json aufgelöst)."""
     cache_file = DATA / "handles.json"
@@ -248,6 +317,7 @@ def build_json(btc):
 
 
 def main():
+    print("collect.py Version 5 (Videodaten, Kanalliste, BTC-Langzeitverlauf)")
     key = os.environ.get("YT_API_KEY")
     if not key:
         sys.exit("Fehler: YT_API_KEY ist nicht gesetzt.")
@@ -260,6 +330,7 @@ def main():
     if vrows:
         append_csv(VID_CSV, VFIELDS, vrows)
     btc = fetch_btc()
+    fetch_btc_full()
     build_json(btc)
 
 
